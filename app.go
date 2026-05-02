@@ -9,6 +9,15 @@ import (
 	"time"
 )
 
+type Queue interface {
+	Push(*Job) error
+	Pop() (*Job, error)
+}
+
+type InMemoryQueue struct {
+	ch chan *Job
+}
+
 // Single job model
 type Job struct {
 	ID         int
@@ -16,6 +25,8 @@ type Job struct {
 	RetryCount int
 	Status     string
 }
+
+var ErrQueueClosed = errors.New("queue closed")
 
 // Wrapper variables for status
 const (
@@ -46,10 +57,19 @@ func process(job *Job) error {
 }
 
 // Actual worker code that picks job from queue and attempts to process
-func worker(workerID int, jobQueue <-chan *Job, wg *sync.WaitGroup) {
+func worker(workerID int, jobQueue Queue, wg *sync.WaitGroup) {
 
 	// Listen for new job from jobs queue
-	for job := range jobQueue {
+	for {
+		job, err := jobQueue.Pop()
+		if err != nil {
+			if errors.Is(err, ErrQueueClosed) {
+				return
+			}
+
+			log.Print(err.Error())
+			continue
+		}
 
 		// Update status from "PENDING" to "RUNNING"
 		job.Status = StatusRunning
@@ -103,7 +123,7 @@ func main() {
 
 	// Create a channel that stores pointers to Job objects.
 	// This is used for simlating a queue.
-	jobQueue := make(chan *Job, QueueCapacity)
+	jobQueue := NewInMemoryQueue(QueueCapacity)
 	log.Print("Initialized queue (channel) for jobs")
 
 	// Start workers, all workers are active in the background and listen to the same channel.
@@ -120,16 +140,40 @@ func main() {
 			RetryCount: 0,
 			Status:     StatusPending,
 		}
-		jobQueue <- job
+		jobQueue.Push(job)
 	}
 
 	// Once all jobs are pushed, close the channel.
 	// Channel can only be closed by the sender
 	// On a buffered channel, even if sender closes the channel, receiver can still read from
 	// the channel, untill the channel is empty.
-	close(jobQueue)
+	jobQueue.Close()
 
 	// Wait for all jobs to be processed
 	wg.Wait()
 	log.Print("All jobs completed")
+}
+
+func NewInMemoryQueue(capacity int) *InMemoryQueue {
+	ch := make(chan *Job, capacity)
+	return &InMemoryQueue{
+		ch: ch,
+	}
+}
+
+func (imq *InMemoryQueue) Push(job *Job) error {
+	imq.ch <- job
+	return nil
+}
+
+func (imq *InMemoryQueue) Pop() (*Job, error) {
+	job, ok := <-imq.ch
+	if !ok {
+		return nil, ErrQueueClosed
+	}
+	return job, nil
+}
+
+func (imq *InMemoryQueue) Close() {
+	close(imq.ch)
 }
