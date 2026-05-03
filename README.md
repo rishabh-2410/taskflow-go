@@ -4,13 +4,13 @@
 
 At runtime, the program:
 
-- creates a buffered job queue
+- creates a Redis-backed job queue connection
 - starts a fixed number of worker goroutines
-- pushes jobs into the queue
+- pushes jobs into a Redis list
 - retries failed jobs with exponential backoff
 - waits until every job finishes with either `SUCCESS` or `FAILED`
 
-This repository is intentionally compact. The full implementation lives in `app.go`.
+This repository is still intentionally small, but it is now split into packages for config, queue, worker, processor, and models.
 
 ## What This Program Does
 
@@ -23,7 +23,7 @@ Each job has:
 - a `RetryCount`
 - a `Status`
 
-Workers continuously read from the shared queue. When a worker receives a job, it marks the job as `RUNNING` and calls `process(job)`. If processing fails, the worker retries the same job until it either succeeds or reaches the retry limit.
+Workers continuously read from the shared queue. In the current version, that queue is backed by Redis. When a worker receives a job, it marks the job as `RUNNING` and calls the processor. If processing fails, the worker retries the same job until it either succeeds or reaches the retry limit.
 
 The current implementation uses a simulated processor that randomly succeeds or fails with a 50/50 outcome. This makes the program useful for understanding concurrency, worker pools, retry loops, and backoff timing.
 
@@ -34,20 +34,23 @@ These values are hard-coded in the program:
 | Setting | Value | Meaning |
 | --- | ---: | --- |
 | `WorkerPool` | `3` | Three worker goroutines process jobs in parallel |
-| `QueueCapacity` | `10` | The buffered channel can hold ten jobs |
+| `QueueCapacity` | `10` | Ten jobs are seeded into the queue on startup |
 | `MaxRetries` | `5` | A job gets up to five total attempts |
+| `RedisAddr` | `localhost:6379` | Redis server address |
+| `RedisQueueName` | `jobs` | Redis list used as the queue |
+| `RedisPopWait` | `5s` | Blocking wait time for each pop attempt |
 
 ## High-Level Architecture
 
 ```mermaid
 flowchart LR
     A["main() starts"] --> B["Create sync.WaitGroup"]
-    B --> C["Create buffered job queue"]
-    C --> D["Start 3 worker goroutines"]
-    D --> E["Create 10 jobs"]
-    E --> F["Push jobs into queue"]
-    F --> G["Close queue"]
-    G --> H["Workers consume jobs concurrently"]
+    B --> C["Load default config"]
+    C --> D["Connect to Redis"]
+    D --> E["Start 3 worker goroutines"]
+    E --> F["Create 10 jobs"]
+    F --> G["LPUSH jobs into Redis list"]
+    G --> H["Workers BRPOP jobs concurrently"]
     H --> I["Each job succeeds or fails after retries"]
     I --> J["wg.Done() for every completed job"]
     J --> K["wg.Wait() unblocks"]
@@ -80,43 +83,41 @@ The program uses four status constants:
 
 ## Execution Flow
 
-The sequence below matches the logic in `main()` and `worker()`. It shows startup plus a representative processing cycle for the workers. In practice, each worker keeps repeating the receive-process-complete loop until the queue is closed and empty.
+The sequence below matches the logic in `cmd/taskflow/app.go` and the worker package. It shows startup plus a representative processing cycle for the workers. In practice, each worker keeps repeating the receive-process-complete loop while polling Redis for more jobs.
 
 ```mermaid
 sequenceDiagram
     participant Main as main()
-    participant Queue as jobQueue
+    participant Redis as Redis Queue
     participant W1 as Worker 1
     participant W2 as Worker 2
     participant W3 as Worker 3
     participant WG as WaitGroup
 
     Main->>WG: Initialize
-    Main->>Queue: Create buffered channel
+    Main->>Redis: Connect and verify with PING
     Main->>W1: Start goroutine
     Main->>W2: Start goroutine
     Main->>W3: Start goroutine
 
     loop For each job
         Main->>WG: Add(1)
-        Main->>Queue: Send *Job
+        Main->>Redis: LPUSH *Job
     end
 
-    Main->>Queue: Close channel
-
     par Concurrent workers
-        W1->>Queue: Receive job
-        Queue-->>W1: *Job
+        W1->>Redis: BRPOP job
+        Redis-->>W1: *Job
         W1->>W1: Process with retries
         W1->>WG: Done()
     and
-        W2->>Queue: Receive job
-        Queue-->>W2: *Job
+        W2->>Redis: BRPOP job
+        Redis-->>W2: *Job
         W2->>W2: Process with retries
         W2->>WG: Done()
     and
-        W3->>Queue: Receive job
-        Queue-->>W3: *Job
+        W3->>Redis: BRPOP job
+        Redis-->>W3: *Job
         W3->>W3: Process with retries
         W3->>WG: Done()
     end
@@ -128,16 +129,17 @@ sequenceDiagram
 
 ## Worker Lifecycle
 
-Each worker runs the same loop and listens to the same channel:
+Each worker runs the same loop and polls the same Redis-backed queue:
 
 ```mermaid
 flowchart TD
-    A["Worker starts"] --> B["Read from jobQueue"]
+    A["Worker starts"] --> B["Call jobQueue.Pop()"]
     B --> C{"Job received?"}
-    C -- "No, queue closed and empty" --> D["Worker exits"]
+    C -- "No, context cancelled" --> D["Worker exits"]
+    C -- "No, no job available yet" --> B
     C -- "Yes" --> E["Set status = RUNNING"]
     E --> F["Set RetryCount for current attempt"]
-    F --> G["Call process(job)"]
+    F --> G["Call processor.Process(ctx, job)"]
     G --> H{"Was processing successful?"}
     H -- "Yes" --> I["Set status = SUCCESS"]
     I --> J["Log final status"]
@@ -188,8 +190,19 @@ If the fifth attempt still fails, the job is marked `FAILED` and the worker move
 
 ```text
 taskflow-go/
-├── app.go
-└── go.mod
+├── cmd/
+│   └── taskflow/
+│       └── app.go
+├── internal/
+│   ├── apperrors/
+│   ├── config/
+│   ├── models/
+│   ├── processor/
+│   ├── queue/
+│   └── worker/
+├── go.mod
+├── go.sum
+└── README.md
 ```
 
 ## How To Run
@@ -197,11 +210,13 @@ taskflow-go/
 ### Requirements
 
 - Go `1.24.5`
+- Redis running on `localhost:6379`
+- Redis password set to `mypassword`
 
 ### Command
 
 ```bash
-go run app.go
+go run ./cmd/taskflow
 ```
 
 ## What You Will See
@@ -209,6 +224,7 @@ go run app.go
 The logs show the worker pool operating in parallel. A typical run includes:
 
 - startup logs
+- Redis connection setup
 - workers picking jobs
 - retry messages for failed attempts
 - success or final failure status for each job
@@ -219,7 +235,6 @@ Example log shape:
 ```text
 Starting taskflow...
 Initialized wait group
-Initialized queue (channel) for jobs
 [Worker-3] picked job job-0
 [Attempt-1] [Job-0] failed: Unable to process job, backing off for 1s
 Job-0 finished successfully
@@ -229,4 +244,4 @@ All jobs completed
 
 ## Summary
 
-This project is a focused example of a concurrent worker-queue system in Go. It shows how buffered channels, goroutines, retry loops, exponential backoff, and `sync.WaitGroup` work together to process a fixed batch of jobs and wait for the entire batch to finish.
+This project is a focused example of a concurrent worker-queue system in Go. It shows how Redis, goroutines, retry loops, exponential backoff, and `sync.WaitGroup` work together to process a fixed batch of jobs and wait for the entire batch to finish.
